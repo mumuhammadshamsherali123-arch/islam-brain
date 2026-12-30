@@ -111,7 +111,7 @@ def search():
     return jsonify(res)
 
 def call_agent(msg, timeout=80):
-    req = urllib.request.Request(AGENT, data=json.dumps({"message": msg, "history": []}).encode(), headers={"Content-Type": "application/json"})
+    req = urllib.request.Request(AGENT, data=json.dumps({"message": msg, "history": []}).encode(), headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0 (islam-brain)", "Accept": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read().decode()).get("reply", "")
 
@@ -147,16 +147,19 @@ def ask():
                 blocks.append("[%s] %s حدیث %d (درجہ: %s)\nعربی: %s\nاردو: %s" % (s["tag"], s["book"], s["number"], ", ".join("%s: %s" % (g["scholar"], g["grade"]) for g in s["grades"]) or "نامعلوم", s["arabic"][:700], s["urdu"][:700]))
         prompt = ("تم ایک محتاط اسلامی علمی معاون ہو۔ نیچے صرف یہی منابع ہیں۔ اصول: (1) جواب صرف انہی منابع سے دو، اپنی طرف سے کوئی آیت، حدیث، نمبر یا سند مت گھڑو۔ "
                   "(2) ہر دعوے کے ساتھ [Q1] یا [H2] جیسا ٹیگ لکھو۔ (3) اگر منابع سوال کا واضح جواب نہ دیں تو صاف کہو کہ ان منابع میں واضح جواب نہیں ملا اور کسی مستند عالم سے رجوع کرو۔ "
-                  "(4) حدیث کا درجہ (صحیح/حسن/ضعیف) بتاؤ، ضعیف سے حکم مت نکالو۔ (5) فتویٰ مت دو، آیات و احادیث کا مفہوم مختصر بیان کرو۔ (6) آیت یا حدیث کا پورا متن مت دہراؤ، صرف مفہوم اور ٹیگ۔ "
+                  "(4) حدیث کا درجہ (صحیح/حسن/ضعیف) بتاؤ، ضعیف سے حکم مت نکالو۔ (5) صرف وہی منابع استعمال کرو جو سوال سے واقعی متعلق ہوں، غیر متعلق کو نظرانداز کرو۔ فتویٰ مت دو، آیات و احادیث کا مفہوم مختصر بیان کرو۔ (6) آیت یا حدیث کا پورا متن مت دہراؤ، صرف مفہوم اور ٹیگ۔ "
                   "جواب کی زبان: %s۔ زیادہ سے زیادہ 8 جملے۔\n\nسوال: %s\n\nمنابع:\n%s" % (LANGNAME[lang], q, "\n\n".join(blocks)))
         try:
             answer = call_agent(prompt)
             ok = {s["tag"] for s in srcs}
             for t in set(re.findall(r"\[((?:Q|H)\d+)\]", answer)):
                 if t not in ok: answer = answer.replace("[%s]" % t, "")
+            cited = set(re.findall(r"\[((?:Q|H)\d+)\]", answer))
+            if cited: srcs = [s for s in srcs if s["tag"] in cited]
         except Exception:
             answer = ""
-    return jsonify(question=q, lang=lang, answer=answer, sources=srcs, keywords=toks,
+    warn = "" if answer else "AI جواب نہیں بنا سکا؛ نیچے صرف تلاش کے نتائج ہیں اور ہو سکتا ہے سب متعلقہ نہ ہوں۔"
+    return jsonify(question=q, lang=lang, answer=answer, warning=warn, sources=srcs, keywords=toks,
                    disclaimer="یہ مشین کی تلاش ہے، فتویٰ نہیں۔ اصل متن اور حوالہ نیچے ڈیٹابیس سے لفظ بہ لفظ ہے؛ فیصلے کے لیے کسی مستند عالم سے رجوع کریں۔")
 
 PAGE = """<!doctype html><html lang=ur dir=rtl><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>اسلامی دماغ</title>
