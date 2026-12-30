@@ -137,12 +137,24 @@ def ask():
         if w not in toks: toks.append(w)
     toks = toks[:16]
     c = db()
-    qs, hs = search_ayat(c, toks, 4), search_had(c, toks, 4)
+    qs, hs = [], []
+    try:
+        rr = call_agent("اس موضوع پر قرآن کی مشہور آیات کے حوالے صرف نمبر کی شکل میں لکھو (سورہ:آیت، جیسے 9:60)، کاما سے الگ، زیادہ سے زیادہ 4، کوئی اور لفظ نہیں۔ موضوع: " + q, 40)
+        for m in re.finditer(r"(\d{1,3})\s*[:：]\s*(\d{1,3})", rr):
+            row = c.execute("SELECT * FROM ayat WHERE sura=? AND aya=?", (int(m.group(1)), int(m.group(2)))).fetchone()
+            if row and len(qs) < 3:
+                d = ayah_dict(row); d["found_by"] = "ai_suggested_verified_in_db"
+                if all(x["ref"] != d["ref"] for x in qs): qs.append(d)
+    except Exception:
+        pass
+    for d in search_ayat(c, toks, 4):
+        if len(qs) < 5 and all(x["ref"] != d["ref"] for x in qs): qs.append(d)
+    hs = search_had(c, toks, 4)
     srcs = []
     for i, s in enumerate(qs, 1): s["tag"] = "Q%d" % i; srcs.append(s)
     for i, s in enumerate(hs, 1): s["tag"] = "H%d" % i; srcs.append(s)
     answer = ""
-    if srcs:
+    if srcs and body.get("summary"):
         blocks = []
         for s in srcs:
             gl = "" if s["type"] == "quran" else " (%s)" % s["grade_level"]
@@ -161,7 +173,7 @@ def ask():
             if cited: srcs = [s for s in srcs if s["tag"] in cited]
         except Exception:
             answer = ""
-    warn = "" if answer else "AI جواب نہیں بنا سکا؛ نیچے صرف تلاش کے نتائج ہیں اور ہو سکتا ہے سب متعلقہ نہ ہوں۔"
+    warn = "نتائج مشین کی تلاش ہیں، ممکن ہے سب برابر متعلقہ نہ ہوں؛ متن اور حوالہ ڈیٹابیس سے لفظ بہ لفظ ہے۔"
     return jsonify(question=q, lang=lang, answer=answer, warning=warn, sources=srcs, keywords=toks,
                    disclaimer="یہ مشین کی تلاش ہے، فتویٰ نہیں۔ اصل متن اور حوالہ نیچے ڈیٹابیس سے لفظ بہ لفظ ہے؛ فیصلے کے لیے کسی مستند عالم سے رجوع کریں۔")
 
@@ -171,7 +183,7 @@ button{background:#c9a24b;font-weight:700}.c{background:#17303f;border-radius:12
 <h2>📖 اسلامی دماغ</h2><input id=q placeholder="سوال لکھیں، مثلاً: نماز کی فضیلت"><select id=l><option value=ur>اردو</option><option value=hi>हिंदी</option></select> <button onclick=go()>پوچھو</button><div id=o></div>
 <script>async function go(){const o=document.getElementById('o');o.innerHTML='<div class=c>تلاش ہو رہی ہے… (پہلی بار 1 منٹ لگ سکتا ہے)</div>';
 try{const r=await fetch('/api/ask',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({q:q.value,lang:l.value})});const j=await r.json();const E=s=>String(s).replace(/</g,'&lt;');
-let h='<div class=c>'+E(j.answer||'اس سوال پر منابع نہیں ملے۔').replace(/\\n/g,'<br>')+'</div>';
+let h='<div class=c>'+E(j.answer||j.warning||'اس سوال پر منابع نہیں ملے۔').replace(/\\n/g,'<br>')+'</div>';
 (j.sources||[]).forEach(s=>{h+='<div class=c><b>['+s.tag+'] '+E(s.ref)+'</b>'+(s.grade_level?' <span class="g '+(s.grade_level=='weak'?'w':'')+'">'+s.grade_level+'</span>':'')+'<div class=ar>'+E(s.arabic.slice(0,600))+'</div>'+E((l.value=='hi'&&s.hindi)?s.hindi:s.urdu.slice(0,600))+(s.grades?'<br><small>'+s.grades.map(g=>E(g.scholar+': '+g.grade)).join(' | ')+'</small>':'')+'</div>'});
 o.innerHTML=h+'<small>'+E(j.disclaimer||'')+'</small>'}catch(e){o.innerHTML='<div class=c>خرابی: '+e+'</div>'}}</script></html>"""
 
