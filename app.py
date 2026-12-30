@@ -24,6 +24,8 @@ STOP = set("""کیا کیسے کیوں کون کب کہاں ہے ہیں تھا �
 کے لیے لئے بارے بارہ کیا ہے की के का को से में पर और या भी नहीं एक यह वह जो इस उन तो है हैं था थे क्या कैसे क्यों कौन कब कहाँ कहां बारे लिए
 في من على الى إلى عن ما هل هو هي ان أن لا the a an of in to is are what how why who""".split())
 
+STOP = set(build_db.norm_ar(w) for w in STOP)
+
 def tokens(q):
     out = []
     for t in re.split(r"[^\w\u0600-\u06FF\u0900-\u097F]+", q or ""):
@@ -61,7 +63,7 @@ def search_ayat(c, toks, n):
     if not toks: return []
     sql = "SELECT a.* FROM ayat_fts f JOIN ayat a ON a.id=f.rowid WHERE ayat_fts MATCH ? ORDER BY bm25(ayat_fts) LIMIT ?"
     seen, out = set(), []
-    for q in ((" AND ".join('"%s"' % t for t in toks[:3]) if len(toks) > 1 else None), fts_query(toks)):
+    for q in ((" AND ".join('"%s"' % t for t in toks[:2]) if len(toks) > 1 else None), fts_query(toks)):
         if not q: continue
         for r in c.execute(sql, (q, n)).fetchall():
             if r["id"] not in seen and len(out) < n: seen.add(r["id"]); out.append(ayah_dict(r))
@@ -123,15 +125,17 @@ def ask():
     q = (body.get("q") or "").strip()[:500]
     lang = body.get("lang") if body.get("lang") in ("ur", "hi") else ("hi" if re.search(r"[\u0900-\u097F]", q) else "ur")
     if not q: return jsonify(error="q required"), 400
-    toks = tokens(q)
+    orig = tokens(q); toks = []
     try:
         kw = call_agent("سوال سے تلاش کے 4 سے 8 اہم الفاظ اردو میں اور ان کے عربی مترادفات دو۔ صرف الفاظ، کاما سے الگ، کوئی اور بات نہیں۔ سوال: " + q, 40)
         for t in re.split(r"[,،\n]+", kw):
             for w in re.sub(r"[^\w\u0600-\u06FF]+", " ", build_db.norm_ar(t)).split():
                 if len(w) >= 2 and w not in STOP and w not in toks: toks.append(w)
-        toks = toks[:16]
     except Exception:
         pass
+    for w in orig:
+        if w not in toks: toks.append(w)
+    toks = toks[:16]
     c = db()
     qs, hs = search_ayat(c, toks, 4), search_had(c, toks, 4)
     srcs = []
