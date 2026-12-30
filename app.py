@@ -127,13 +127,13 @@ def ask():
     try:
         kw = call_agent("سوال سے تلاش کے 4 سے 8 اہم الفاظ اردو میں اور ان کے عربی مترادفات دو۔ صرف الفاظ، کاما سے الگ، کوئی اور بات نہیں۔ سوال: " + q, 40)
         for t in re.split(r"[,،\n]+", kw):
-            for w in build_db.norm_ar(t).split():
+            for w in re.sub(r"[^\w\u0600-\u06FF]+", " ", build_db.norm_ar(t)).split():
                 if len(w) >= 2 and w not in STOP and w not in toks: toks.append(w)
         toks = toks[:16]
     except Exception:
         pass
     c = db()
-    qs, hs = search_ayat(c, toks, 5), search_had(c, toks, 6)
+    qs, hs = search_ayat(c, toks, 4), search_had(c, toks, 4)
     srcs = []
     for i, s in enumerate(qs, 1): s["tag"] = "Q%d" % i; srcs.append(s)
     for i, s in enumerate(hs, 1): s["tag"] = "H%d" % i; srcs.append(s)
@@ -141,17 +141,16 @@ def ask():
     if srcs:
         blocks = []
         for s in srcs:
-            if s["type"] == "quran":
-                blocks.append("[%s] قرآن %s\nعربی: %s\nاردو: %s" % (s["tag"], s["ref"], s["arabic"], s["urdu"]))
-            else:
-                blocks.append("[%s] %s حدیث %d (درجہ: %s)\nعربی: %s\nاردو: %s" % (s["tag"], s["book"], s["number"], ", ".join("%s: %s" % (g["scholar"], g["grade"]) for g in s["grades"]) or "نامعلوم", s["arabic"][:700], s["urdu"][:700]))
-        prompt = ("تم ایک محتاط اسلامی علمی معاون ہو۔ نیچے صرف یہی منابع ہیں۔ اصول: (1) جواب صرف انہی منابع سے دو، اپنی طرف سے کوئی آیت، حدیث، نمبر یا سند مت گھڑو۔ "
-                  "(2) ہر دعوے کے ساتھ [Q1] یا [H2] جیسا ٹیگ لکھو۔ (3) اگر منابع سوال کا واضح جواب نہ دیں تو صاف کہو کہ ان منابع میں واضح جواب نہیں ملا اور کسی مستند عالم سے رجوع کرو۔ "
-                  "(4) حدیث کا درجہ (صحیح/حسن/ضعیف) بتاؤ، ضعیف سے حکم مت نکالو۔ (5) صرف وہی منابع استعمال کرو جو سوال سے واقعی متعلق ہوں، غیر متعلق کو نظرانداز کرو۔ فتویٰ مت دو، آیات و احادیث کا مفہوم مختصر بیان کرو۔ (6) آیت یا حدیث کا پورا متن مت دہراؤ، صرف مفہوم اور ٹیگ۔ "
-                  "جواب کی زبان: %s۔ زیادہ سے زیادہ 8 جملے۔\n\nسوال: %s\n\nمنابع:\n%s" % (LANGNAME[lang], q, "\n\n".join(blocks)))
+            gl = "" if s["type"] == "quran" else " (%s)" % s["grade_level"]
+            blocks.append("[%s] %s%s: %s" % (s["tag"], s["ref"], gl, re.sub(r"\s+", " ", s["urdu"])[:230]))
+        prompt = ("صرف نیچے دیے منابع سے جواب دو، اپنی طرف سے آیت/حدیث/نمبر مت گھڑو۔ ہر بات کے ساتھ [Q1] یا [H2] جیسا ٹیگ لکھو۔ صرف متعلقہ منابع لو۔ "
+                  "اگر واضح جواب نہ ملے تو کہو کہ اس میں واضح جواب نہیں، کسی عالم سے پوچھیں۔ فتویٰ نہ دو، تعارف یا سلام نہ لکھو، متن نقل نہ کرو، زیادہ سے زیادہ 6 جملے۔ زبان: %s۔\n"
+                  "سوال: %s\nمنابع:\n%s" % (LANGNAME[lang], q, "\n".join(blocks)))
+        prompt = prompt[:2900]
         try:
-            answer = call_agent(prompt)
+            answer = call_agent(prompt).strip()
             ok = {s["tag"] for s in srcs}
+            answer = re.sub(r"\(((?:Q|H)\d+)\)", r"[\1]", answer)
             for t in set(re.findall(r"\[((?:Q|H)\d+)\]", answer)):
                 if t not in ok: answer = answer.replace("[%s]" % t, "")
             cited = set(re.findall(r"\[((?:Q|H)\d+)\]", answer))
