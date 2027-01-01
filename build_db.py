@@ -31,6 +31,26 @@ def fetch_any(name):
     try: return fetch(HB + name + ".json", 2)
     except Exception: return fetch(HB2 + name + ".json", 3)
 
+def build_wiki(c):
+    import glob, gzip
+    parts = sorted(glob.glob(os.path.join(HERE, "data", "wiki.jsonl.gz.p*")))
+    if not parts: print("no wiki data"); return
+    raw = gzip.decompress(b"".join(open(p, "rb").read() for p in parts)).decode("utf-8")
+    c.execute("CREATE TABLE wiki(id INTEGER PRIMARY KEY, l TEXT, t TEXT, en TEXT, x TEXT, t_n TEXT, x_n TEXT)")
+    n = 0
+    for line in raw.splitlines():
+        try: d = json.loads(line)
+        except Exception: continue
+        n += 1
+        t = d["t"]; en = d.get("en") or (t if d["l"] == "en" else "")
+        c.execute("INSERT INTO wiki VALUES(?,?,?,?,?,?,?)", (n, d["l"], t, en, d["x"], norm_ar(t + " " + (en if en != t else "")), norm_ar(d["x"])))
+    c.executescript("""
+    CREATE VIRTUAL TABLE wiki_fts USING fts5(t_n, x_n, content='wiki', content_rowid='id', tokenize='unicode61 remove_diacritics 2');
+    INSERT INTO wiki_fts(rowid, t_n, x_n) SELECT id, t_n, x_n FROM wiki;
+    CREATE INDEX ix_w ON wiki(l);
+    """)
+    print("wiki", n)
+
 def main():
     if os.path.exists(DB): os.remove(DB)
     c = sqlite3.connect(DB)
@@ -63,6 +83,7 @@ def main():
     INSERT INTO had_fts(rowid, ar_n, ur_n) SELECT id, ar_n, ur_n FROM ahadith;
     CREATE INDEX ix_a ON ayat(sura, aya); CREATE INDEX ix_h ON ahadith(book, num);
     """)
+    build_wiki(c)
     c.commit(); c.execute("VACUUM"); c.close()
     print("done", os.path.getsize(DB) // 1024 // 1024, "MB")
 
