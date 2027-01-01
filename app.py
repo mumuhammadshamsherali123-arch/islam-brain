@@ -108,15 +108,21 @@ def hadith():
 import numpy as np, time as _time
 MD = os.path.join(HERE, "model")
 _B = {}
+import io, glob
+def _npy(name):
+    p = os.path.join(MD, name)
+    if os.path.exists(p): return np.load(p)
+    data = b"".join(open(f, "rb").read() for f in sorted(glob.glob(p + ".p*")))
+    return np.load(io.BytesIO(data))
 def brain():
     if not _B:
         _B["words"] = json.load(open(os.path.join(MD, "vocab.json")))
         _B["idx"] = {w: i for i, w in enumerate(_B["words"])}
-        _B["W"] = np.load(os.path.join(MD, "W.npy")).astype(np.float32)
+        _B["W"] = _npy("W.npy").astype(np.float32)
         _B["Wn"] = _B["W"] / (np.linalg.norm(_B["W"], axis=1, keepdims=True) + 1e-9)
-        _B["idf"] = np.load(os.path.join(MD, "idf.npy")).astype(np.float32)
-        _B["DA"] = np.load(os.path.join(MD, "DA.npy")).astype(np.float32)
-        _B["DH"] = np.load(os.path.join(MD, "DH.npy")).astype(np.float32)
+        _B["idf"] = _npy("idf.npy").astype(np.float32)
+        _B["DA"] = _npy("DA.npy").astype(np.float32)
+        _B["DH"] = _npy("DH.npy").astype(np.float32)
     return _B
 
 IDF_MIN = 1.2   # words more common than this are treated as filler
