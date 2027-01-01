@@ -204,6 +204,54 @@ def search():
     typ = request.args.get("type", "all")
     return jsonify(tokens=ws, related=exp, quran=qs if typ in ("all", "quran") else [], hadith=hs if typ in ("all", "hadith") else [])
 
+
+def wiki_ok(c):
+    return c.execute("SELECT 1 FROM sqlite_master WHERE name='wiki'").fetchone() is not None
+
+def wiki_search(q, lang, n=4):
+    c = db()
+    if not wiki_ok(c): return []
+    toks = [t for t in tokens(q) if len(t) >= 2][:8]
+    if not toks: return []
+    sql = ("SELECT w.*, bm25(wiki_fts, 8.0, 1.0) AS s FROM wiki_fts f JOIN wiki w ON w.id=f.rowid "
+           "WHERE wiki_fts MATCH ? ORDER BY s LIMIT 40")
+    seen, rows, tries = set(), [], []
+    if len(toks) > 1: tries.append((" AND ".join('"%s"' % t for t in toks[:4]), "exact"))
+    tries.append((" OR ".join('"%s"' % t for t in toks), "near"))
+    for mq, kind in tries:
+        try: rs = c.execute(sql, (mq,)).fetchall()
+        except Exception: rs = []
+        for r in rs:
+            if r["id"] in seen: continue
+            seen.add(r["id"]); rows.append((r, kind))
+        if len(rows) >= n: break
+    # direct title hits: any 1-3 word phrase of the question equal to an article title
+    cands = []
+    for L in (3, 2, 1):
+        for i in range(0, len(toks) - L + 1): cands.append(" ".join(toks[i:i + L]))
+    for ph in cands:
+        for r in c.execute("SELECT w.*, -100.0 AS s FROM wiki w WHERE lower(t_n) = ? LIMIT 4", (ph.lower(),)).fetchall():
+            if r["id"] not in seen: seen.add(r["id"]); rows.append((r, "title"))
+    isq = "en" if re.search(r"[A-Za-z]{3,}", q) and not re.search(r"[\u0600-\u06FF\u0900-\u097F]", q) else ("ur" if lang == "ur" else "hi")
+    qn = " ".join(toks)
+    def tkey(t):
+        r, kind = t; tn = (r["t_n"] or "").split(" ")[0:1]
+        title_hit = build_db.norm_ar(r["t"]).lower() in build_db.norm_ar(q).lower() or build_db.norm_ar(r["en"] or "-").lower() in build_db.norm_ar(q).lower()
+        return (kind != "title" and not title_hit, kind not in ("title", "exact"), r["l"] != isq, r["s"])
+    rows.sort(key=tkey)
+    out = []
+    for r, kind in rows[:n]:
+        txt = re.sub(r"\s+", " ", r["x"]).strip()
+        out.append({"type": "ilm", "title": r["t"], "lang": r["l"], "en_title": r["en"], "match": kind, "note": ("قریبی نتیجہ — عین جواب نہ ہو سکتا ہے" if kind == "near" else ""), "text": txt[:1400],
+                    "source": "https://%s.wikipedia.org/wiki/%s" % (r["l"], r["t"].replace(" ", "_")), "license": "Wikipedia, CC BY-SA 4.0"})
+    return out
+
+@app.route("/api/ilm")
+def ilm():
+    if limited(): return jsonify(error="rate limit"), 429
+    q = request.args.get("q", "")
+    return jsonify(results=wiki_search(q, "hi" if re.search(r"[\u0900-\u097F]", q) else "ur", 8))
+
 @app.route("/api/ask", methods=["POST", "GET"])
 def ask():
     if limited(): return jsonify(error="مفت حد: 30 فی منٹ، 400 فی دن — تھوڑی دیر بعد کوشش کریں"), 429
@@ -211,6 +259,10 @@ def ask():
     q = (body.get("q") or request.args.get("q") or "").strip()[:400]
     lang = body.get("lang") or request.args.get("lang") or ("hi" if re.search(r"[\u0900-\u097F]", q) else "ur")
     if not q: return jsonify(error="q required"), 400
+    mode = body.get("mode") or request.args.get("mode") or "all"
+    ilm_res = wiki_search(q, lang, 4) if mode in ("all", "ilm") else []
+    if mode == "ilm":
+        return jsonify(question=q, lang=lang, answer=("%d لیکھ ملے۔ متن ویکیپیڈیا سے لفظ بہ لفظ ہے۔" % len(ilm_res)) if ilm_res else "اس سوال کا واضح جواب ان لیکھوں میں نہیں ملا۔", ilm=ilm_res, disclaimer="یہ مشین کی تلاش ہے۔ صحت، قانون اور مالی معاملات میں ماہر سے رجوع کریں۔")
     ws, exp, qs, hs = smart_search(q, 5, 5)
     srcs = []
     for i, s in enumerate(qs, 1): s["tag"] = "Q%d" % i; srcs.append(s)
@@ -218,7 +270,7 @@ def ask():
     note = "احادیث کا ہندی ترجمہ ان ذرائع میں موجود نہیں، اس لیے عربی و اردو دی گئی ہے۔" if lang == "hi" else ""
     ans = ("%d آیات اور %d احادیث ملیں۔ متن اور حوالہ ڈیٹابیس سے لفظ بہ لفظ ہے؛ کوئی جملہ مشین نے گھڑا نہیں۔" % (len(qs), len(hs))) if srcs else "اس سوال پر منابع نہیں ملے۔"
     return jsonify(question=q, lang=lang, answer=ans, warning="نتائج مشین کی تلاش ہیں، ممکن ہے سب برابر متعلقہ نہ ہوں۔", note=note,
-                   sources=srcs, keywords=ws, related_words=exp,
+                   sources=srcs, ilm=ilm_res, keywords=ws, related_words=exp,
                    disclaimer="یہ مشین کی تلاش ہے، فتویٰ نہیں۔ فیصلے کے لیے کسی مستند عالم سے رجوع کریں۔")
 
 PAGE = """<!doctype html><html lang=ur dir=rtl><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>اسلامی دماغ</title>
