@@ -1,4 +1,4 @@
-import json, os, re, sqlite3, urllib.request
+import json, os, re, sqlite3
 from flask import Flask, jsonify, request, Response
 import build_db
 
@@ -24,6 +24,7 @@ STOP = set("""کیا کیسے کیوں کون کب کہاں ہے ہیں تھا �
 کے لیے لئے بارے بارہ کیا ہے की के का को से में पर और या भी नहीं एक यह वह जो इस उन तो है हैं था थे क्या कैसे क्यों कौन कब कहाँ कहां बारे लिए
 في من على الى إلى عن ما هل هو هي ان أن لا the a an of in to is are what how why who""".split())
 
+STOP |= set('کن کس کسے جاتی جاتا جاتے دی دیا دیتے گیا گئی گئے ہوئی ہوئے چاہیے سکتا سکتی کہ لیے بعد ساتھ والے والی والا تک'.split())
 STOP = set(build_db.norm_ar(w) for w in STOP)
 
 def tokens(q):
@@ -104,78 +105,115 @@ def hadith():
     r = db().execute("SELECT * FROM ahadith WHERE book=? AND num=?", (request.args.get("book", ""), n)).fetchone()
     return jsonify(result=had_dict(r) if r else None)
 
+import numpy as np, time as _time
+MD = os.path.join(HERE, "model")
+_B = {}
+def brain():
+    if not _B:
+        _B["words"] = json.load(open(os.path.join(MD, "vocab.json")))
+        _B["idx"] = {w: i for i, w in enumerate(_B["words"])}
+        _B["W"] = np.load(os.path.join(MD, "W.npy")).astype(np.float32)
+        _B["Wn"] = _B["W"] / (np.linalg.norm(_B["W"], axis=1, keepdims=True) + 1e-9)
+        _B["idf"] = np.load(os.path.join(MD, "idf.npy")).astype(np.float32)
+        _B["DA"] = np.load(os.path.join(MD, "DA.npy")).astype(np.float32)
+        _B["DH"] = np.load(os.path.join(MD, "DH.npy")).astype(np.float32)
+    return _B
+
+IDF_MIN = 1.2   # words more common than this are treated as filler
+def qtoks(q):
+    B = brain(); out = []
+    for w in tokens(q):
+        i = B["idx"].get(w)
+        if i is None or B["idf"][i] >= IDF_MIN: out.append(w)
+    return out or tokens(q)
+
+def qvec(ws):
+    B = brain(); ii = [B["idx"][w] for w in ws if w in B["idx"]]
+    if not ii: return None, []
+    v = (B["W"][ii] * B["idf"][ii][:, None]).sum(0); n = np.linalg.norm(v)
+    return (v / n if n else None), ii
+
+def neighbours(ii, k=3):
+    B = brain(); out = []
+    for i in ii:
+        sims = B["Wn"] @ B["Wn"][i]
+        for j in np.argsort(-sims)[1:k + 1]:
+            w = B["words"][j]
+            if sims[j] > 0.6 and w not in out and w not in STOP: out.append(w)
+    return out
+
+def dense(M, v, n):
+    s = M @ v
+    top = np.argpartition(-s, min(n, len(s) - 1))[:n]
+    top = top[np.argsort(-s[top])]
+    return [int(i) + 1 for i in top]
+
+def fuse(lists, wts=(1.0, 0.7), k=60):
+    sc = {}
+    for w, lst in zip(wts, lists):
+        for r, key in enumerate(lst): sc[key] = sc.get(key, 0) + w / (k + r)
+    return sc
+
+def smart_search(q, nq=5, nh=5, book=None):
+    c = db(); ws = qtoks(q); v, ii = qvec(ws)
+    exp = neighbours(ii, 3) if ii else []
+    fq = search_ayat(c, ws, 25); fh = search_had(c, ws, 25, book)
+    qk = [(x["sura"], x["aya"]) for x in fq]; hk = [(x["book"], x["number"]) for x in fh]
+    dq, dh = [], []
+    if v is not None:
+        B = brain()
+        for i in dense(B["DA"], v, 25):
+            r = c.execute("SELECT sura, aya FROM ayat WHERE id=?", (i,)).fetchone()
+            if r: dq.append((r[0], r[1]))
+        for i in dense(B["DH"], v, 40):
+            r = c.execute("SELECT book, num FROM ahadith WHERE id=?", (i,)).fetchone()
+            if r and (not book or r[0] == book): dh.append((r[0], r[1]))
+    sq = fuse([qk, dq]); sh = fuse([hk, dh])
+    byq = {(x["sura"], x["aya"]): x for x in fq}; byh = {(x["book"], x["number"]): x for x in fh}
+    def load_q(k):
+        if k in byq: return byq[k]
+        r = c.execute("SELECT * FROM ayat WHERE sura=? AND aya=?", k).fetchone(); return ayah_dict(r) if r else None
+    def load_h(k):
+        if k in byh: return byh[k]
+        r = c.execute("SELECT * FROM ahadith WHERE book=? AND num=?", k).fetchone(); return had_dict(r) if r else None
+    outq = [x for x in (load_q(k) for k, _ in sorted(sq.items(), key=lambda t: -t[1])[:nq]) if x]
+    cand = [x for x in (load_h(k) for k, _ in sorted(sh.items(), key=lambda t: -t[1])[:nh * 3]) if x]
+    pen = {"sahih": 0, "hasan": 1, "mixed": 2, "unknown": 3, "weak": 6}
+    cand.sort(key=lambda x: -(sh[(x["book"], x["number"])] - 0.0015 * pen[x["grade_level"]]))
+    return ws, exp, outq, cand[:nh]
+
+_HITS = {}
+def limited():
+    ip = (request.headers.get("X-Forwarded-For", request.remote_addr) or "?").split(",")[0].strip()
+    now = _time.time(); h = [t for t in _HITS.get(ip, []) if now - t < 86400]
+    if len(h) >= 400 or sum(1 for t in h if now - t < 60) >= 30: return True
+    h.append(now); _HITS[ip] = h
+    if len(_HITS) > 5000: _HITS.clear()
+    return False
+
 @app.route("/api/search")
 def search():
-    q = request.args.get("q", ""); typ = request.args.get("type", "all"); toks = tokens(q); c = db()
-    res = {"tokens": toks}
-    if typ in ("all", "quran"): res["quran"] = search_ayat(c, toks, 10)
-    if typ in ("all", "hadith"): res["hadith"] = search_had(c, toks, 10, request.args.get("book"))
-    return jsonify(res)
+    if limited(): return jsonify(error="rate limit"), 429
+    ws, exp, qs, hs = smart_search(request.args.get("q", ""), 10, 10, request.args.get("book"))
+    typ = request.args.get("type", "all")
+    return jsonify(tokens=ws, related=exp, quran=qs if typ in ("all", "quran") else [], hadith=hs if typ in ("all", "hadith") else [])
 
-def call_agent(msg, timeout=80):
-    req = urllib.request.Request(AGENT, data=json.dumps({"message": msg, "history": []}).encode(), headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0 (islam-brain)", "Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read().decode()).get("reply", "")
-
-LANGNAME = {"ur": "اردو (Urdu script)", "hi": "हिंदी (Devanagari)"}
-
-@app.route("/api/ask", methods=["POST"])
+@app.route("/api/ask", methods=["POST", "GET"])
 def ask():
+    if limited(): return jsonify(error="مفت حد: 30 فی منٹ، 400 فی دن — تھوڑی دیر بعد کوشش کریں"), 429
     body = request.get_json(silent=True) or {}
-    q = (body.get("q") or "").strip()[:500]
-    lang = body.get("lang") if body.get("lang") in ("ur", "hi") else ("hi" if re.search(r"[\u0900-\u097F]", q) else "ur")
+    q = (body.get("q") or request.args.get("q") or "").strip()[:400]
+    lang = body.get("lang") or request.args.get("lang") or ("hi" if re.search(r"[\u0900-\u097F]", q) else "ur")
     if not q: return jsonify(error="q required"), 400
-    orig = tokens(q); toks = []
-    try:
-        kw = call_agent("سوال سے تلاش کے 4 سے 8 اہم الفاظ اردو میں اور ان کے عربی مترادفات دو۔ صرف الفاظ، کاما سے الگ، کوئی اور بات نہیں۔ سوال: " + q, 40)
-        for t in re.split(r"[,،\n]+", kw):
-            for w in re.sub(r"[^\w\u0600-\u06FF]+", " ", build_db.norm_ar(t)).split():
-                if len(w) >= 2 and w not in STOP and w not in toks: toks.append(w)
-    except Exception:
-        pass
-    for w in orig:
-        if w not in toks: toks.append(w)
-    toks = toks[:16]
-    c = db()
-    qs, hs = [], []
-    try:
-        rr = call_agent("اس موضوع پر قرآن کی مشہور آیات کے حوالے صرف نمبر کی شکل میں لکھو (سورہ:آیت، جیسے 9:60)، کاما سے الگ، زیادہ سے زیادہ 4، کوئی اور لفظ نہیں۔ موضوع: " + q, 40)
-        for m in re.finditer(r"(\d{1,3})\s*[:：]\s*(\d{1,3})", rr):
-            row = c.execute("SELECT * FROM ayat WHERE sura=? AND aya=?", (int(m.group(1)), int(m.group(2)))).fetchone()
-            if row and len(qs) < 3:
-                d = ayah_dict(row); d["found_by"] = "ai_suggested_verified_in_db"
-                if all(x["ref"] != d["ref"] for x in qs): qs.append(d)
-    except Exception:
-        pass
-    for d in search_ayat(c, toks, 4):
-        if len(qs) < 5 and all(x["ref"] != d["ref"] for x in qs): qs.append(d)
-    hs = search_had(c, toks, 4)
+    ws, exp, qs, hs = smart_search(q, 5, 5)
     srcs = []
     for i, s in enumerate(qs, 1): s["tag"] = "Q%d" % i; srcs.append(s)
     for i, s in enumerate(hs, 1): s["tag"] = "H%d" % i; srcs.append(s)
-    answer = ""
-    if srcs and body.get("summary"):
-        blocks = []
-        for s in srcs:
-            gl = "" if s["type"] == "quran" else " (%s)" % s["grade_level"]
-            blocks.append("[%s] %s%s: %s" % (s["tag"], s["ref"], gl, re.sub(r"\s+", " ", s["urdu"])[:230]))
-        prompt = ("صرف نیچے دیے منابع سے جواب دو، اپنی طرف سے آیت/حدیث/نمبر مت گھڑو۔ ہر بات کے ساتھ [Q1] یا [H2] جیسا ٹیگ لکھو۔ صرف متعلقہ منابع لو۔ "
-                  "اگر واضح جواب نہ ملے تو کہو کہ اس میں واضح جواب نہیں، کسی عالم سے پوچھیں۔ فتویٰ نہ دو، تعارف یا سلام نہ لکھو، متن نقل نہ کرو، زیادہ سے زیادہ 6 جملے۔ زبان: %s۔\n"
-                  "سوال: %s\nمنابع:\n%s" % (LANGNAME[lang], q, "\n".join(blocks)))
-        prompt = prompt[:2900]
-        try:
-            answer = call_agent(prompt).strip()
-            ok = {s["tag"] for s in srcs}
-            answer = re.sub(r"\(((?:Q|H)\d+)\)", r"[\1]", answer)
-            for t in set(re.findall(r"\[((?:Q|H)\d+)\]", answer)):
-                if t not in ok: answer = answer.replace("[%s]" % t, "")
-            cited = set(re.findall(r"\[((?:Q|H)\d+)\]", answer))
-            if cited: srcs = [s for s in srcs if s["tag"] in cited]
-        except Exception:
-            answer = ""
-    warn = "نتائج مشین کی تلاش ہیں، ممکن ہے سب برابر متعلقہ نہ ہوں؛ متن اور حوالہ ڈیٹابیس سے لفظ بہ لفظ ہے۔"
-    return jsonify(question=q, lang=lang, answer=answer, warning=warn, sources=srcs, keywords=toks,
-                   disclaimer="یہ مشین کی تلاش ہے، فتویٰ نہیں۔ اصل متن اور حوالہ نیچے ڈیٹابیس سے لفظ بہ لفظ ہے؛ فیصلے کے لیے کسی مستند عالم سے رجوع کریں۔")
+    note = "احادیث کا ہندی ترجمہ ان ذرائع میں موجود نہیں، اس لیے عربی و اردو دی گئی ہے۔" if lang == "hi" else ""
+    ans = ("%d آیات اور %d احادیث ملیں۔ متن اور حوالہ ڈیٹابیس سے لفظ بہ لفظ ہے؛ کوئی جملہ مشین نے گھڑا نہیں۔" % (len(qs), len(hs))) if srcs else "اس سوال پر منابع نہیں ملے۔"
+    return jsonify(question=q, lang=lang, answer=ans, warning="نتائج مشین کی تلاش ہیں، ممکن ہے سب برابر متعلقہ نہ ہوں۔", note=note,
+                   sources=srcs, keywords=ws, related_words=exp,
+                   disclaimer="یہ مشین کی تلاش ہے، فتویٰ نہیں۔ فیصلے کے لیے کسی مستند عالم سے رجوع کریں۔")
 
 PAGE = """<!doctype html><html lang=ur dir=rtl><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>اسلامی دماغ</title>
 <style>body{font-family:system-ui,'Noto Naskh Arabic',serif;background:#0f1d26;color:#eee;margin:0;padding:12px;line-height:1.9}input,button,select{font-size:16px;padding:10px;border-radius:10px;border:0}input{width:100%;box-sizing:border-box;margin-bottom:8px}
